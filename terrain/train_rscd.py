@@ -1,6 +1,6 @@
 """Run the three-model RSCD benchmark from the root of the timm checkout.
 
-    python -m terrain.train_rscd --data /path/to/RSCD --output /path/to/run
+    python -m terrain.train_rscd --data /path/to/RSCD --output /path/to/run --modes head full
 
 Run with --smoke first to check cached weights, data loading, AMP, and one epoch
 on a few images per class. Its artifacts go under OUTPUT/smoke. Rerun the same
@@ -29,11 +29,13 @@ from timm.scheduler.cosine_lr import CosineLRScheduler
 from timm.utils import random_seed
 
 
-MODELS = (
-    'resnet50.a1_in1k',
-    'mobilenetv3_large_100.ra_in1k',
-    'vit_small_patch16_224.augreg_in1k',
-)
+# Modules used by each model's forward_head(). ViT-Small uses CLS token pooling.
+HEAD_MODULES = {
+    'resnet50.a1_in1k': ('global_pool', 'fc'),
+    'mobilenetv3_large_100.ra_in1k': ('global_pool', 'conv_head', 'norm_head', 'act2', 'flatten', 'classifier'),
+    'vit_small_patch16_224.augreg_in1k': ('fc_norm', 'head_drop', 'head'),
+}
+MODELS = tuple(HEAD_MODULES)
 SPLITS = ('train', 'vali_20k', 'test_50k')
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png'}
 NUM_CLASSES = 27
@@ -49,12 +51,18 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, required=True, help='RSCD directory with the three original splits')
     parser.add_argument('--output', type=Path, required=True, help='directory for checkpoints and results')
+    parser.add_argument(
+        '--modes', nargs='+', choices=('head', 'full'), default=['full'],
+        help='head trains all forward_head parameters; full fine-tunes the entire model',
+    )
     parser.add_argument('--epochs', type=int, default=5)
     parser.add_argument('--micro-batch', type=int, default=32, help='batch before gradient accumulation')
     parser.add_argument('--workers', type=int, default=8)
     parser.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
     parser.add_argument('--smoke', action='store_true', help='check train/validation only on a few images per class')
     args = parser.parse_args()
+    if len(args.modes) != len(set(args.modes)):
+        parser.error('--modes cannot contain duplicates')
     if args.epochs < 1 or args.workers < 0:
         parser.error('--epochs must be positive and --workers must be non-negative')
     if args.micro_batch < 1 or EFFECTIVE_BATCH % args.micro_batch:
@@ -163,8 +171,14 @@ def train_epoch(
         scheduler: CosineLRScheduler,
         device: torch.device,
         epoch: int,
+        head_modules: tuple[str, ...],
 ) -> dict:
     model.train()
+    if head_modules:
+        # Keep the root in train mode for head dropout that uses model.training.
+        # Every backbone child stays in eval so its buffers are frozen too.
+        for name, module in model.named_children():
+            module.train(name in head_modules)
     amp = device.type == 'cuda'
     accumulation = EFFECTIVE_BATCH // loader.batch_size
     loss_sum = torch.zeros((), device=device)
@@ -253,25 +267,33 @@ def score(metrics: dict) -> tuple[float, float]:
 
 def train_model(
         name: str,
+        mode: str,
         splits: dict,
         labels: list[str],
         args: argparse.Namespace,
         device: torch.device,
 ) -> dict:
-    directory = args.output / name
-    directory.mkdir(exist_ok=True)
+    directory = args.output / mode / name
+    directory.mkdir(parents=True, exist_ok=True)
     last_path = directory / 'last.pt'
     epochs = 1 if args.smoke else args.epochs
     state = torch.load(last_path, map_location='cpu', weights_only=True) if last_path.exists() else None
     if state and len(state['metadata']['history']) == epochs:
         return state['metadata']
 
-    print(f'Training {name}', flush=True)
     random_seed(SEED)
     model = build_model(name, pretrained=state is None).to(device)
+    head_modules = HEAD_MODULES[name] if mode == 'head' else ()
+    if head_modules:
+        model.requires_grad_(False)
+        for module_name in head_modules:
+            model.get_submodule(module_name).requires_grad_(True)
+    trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    trainable_params = sum(parameter.numel() for parameter in trainable)
+    print(f'Training {name} [{mode}], {trainable_params:,} trainable parameters', flush=True)
     train_loader = build_loader(splits['train'], labels, model, args, train=True)
     val_loader = build_loader(splits['vali_20k'], labels, model, args, train=False)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
+    optimizer = torch.optim.AdamW(trainable, lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     total_steps = epochs * math.ceil(len(train_loader) / (EFFECTIVE_BATCH // args.micro_batch))
     warmup_steps = round(total_steps * WARMUP_FRACTION)
     scheduler = CosineLRScheduler(
@@ -285,6 +307,8 @@ def train_model(
     scaler = torch.amp.GradScaler(device.type, enabled=device.type == 'cuda')
     metadata = {
         'model': name,
+        'mode': mode,
+        'trainable_params': trainable_params,
         'history': [],
         'best_epoch': None,
         'validation': None,
@@ -305,7 +329,7 @@ def train_model(
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
         started = time.monotonic()
-        training = train_epoch(model, train_loader, optimizer, scaler, scheduler, device, epoch)
+        training = train_epoch(model, train_loader, optimizer, scaler, scheduler, device, epoch, head_modules)
         if device.type == 'cuda':
             torch.cuda.synchronize(device)
             peak = torch.cuda.max_memory_allocated(device) / 1024**3
@@ -335,7 +359,7 @@ def train_model(
         if is_best and previous_best is not None:
             (directory / f'best-{previous_best}.pt').unlink(missing_ok=True)
         print(
-            f'{name} epoch {epoch}/{epochs} loss={training["loss"]:.4f} '
+            f'{name} [{mode}] epoch {epoch}/{epochs} loss={training["loss"]:.4f} '
             f'val_macro_f1={metrics["macro_f1"]:.4f} val_top1={metrics["top1"]:.4f} '
             f'amp_skipped={training["amp_skipped_updates"]}',
             flush=True,
@@ -351,7 +375,7 @@ def test_model(
         device: torch.device,
 ) -> dict:
     name = result['model']
-    directory = args.output / name
+    directory = args.output / result['mode'] / name
     path = directory / 'result.json'
     if path.exists():
         return json.loads(path.read_text())
@@ -370,11 +394,17 @@ def test_model(
 def report(results: list[dict], output: Path) -> None:
     ranked = sorted(results, key=lambda result: score(result['validation']), reverse=True)
     rows = []
+    mode_ranks = Counter()
     for rank, result in enumerate(ranked, 1):
         test = result.get('test', {})
+        mode = result['mode']
+        mode_ranks[mode] += 1
         rows.append({
             'validation_rank': rank,
+            'mode_rank': mode_ranks[mode],
+            'mode': mode,
             'model': result['model'],
+            'trainable_params': result['trainable_params'],
             'best_epoch': result['best_epoch'],
             'val_macro_f1': result['validation']['macro_f1'],
             'val_top1': result['validation']['top1'],
@@ -389,7 +419,11 @@ def report(results: list[dict], output: Path) -> None:
         writer.writeheader()
         writer.writerows(rows)
     pending.replace(output / 'summary.csv')
-    print(f'Validation winner: {ranked[0]["model"]}\nSummary: {output / "summary.csv"}', flush=True)
+    print(f'Validation winner: {ranked[0]["model"]} [{ranked[0]["mode"]}]', flush=True)
+    for row in rows:
+        if row['mode_rank'] == 1:
+            print(f'{row["mode"]} winner: {row["model"]}', flush=True)
+    print(f'Summary: {output / "summary.csv"}', flush=True)
 
 
 def run(args: argparse.Namespace) -> None:
@@ -425,7 +459,7 @@ def run(args: argparse.Namespace) -> None:
         else:
             write_json(config_path, config)
 
-        results = [train_model(name, splits, labels, args, device) for name in MODELS]
+        results = [train_model(name, mode, splits, labels, args, device) for mode in args.modes for name in MODELS]
         if not args.smoke:
             results = [test_model(result, splits['test_50k'], labels, args, device) for result in results]
         report(results, args.output)
